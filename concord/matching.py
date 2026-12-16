@@ -11,6 +11,14 @@ from tempfile import TemporaryDirectory
 from .rules import compare, normalize
 
 
+PROGRESS_BATCH = 1000
+
+
+def _progress(on_progress, stage, **values):
+    if on_progress is not None:
+        on_progress(dict(stage=stage, **values))
+
+
 SCHEMA = """
 CREATE TABLE entity (
     side INTEGER, id TEXT, PRIMARY KEY(side, id)
@@ -54,11 +62,15 @@ def _name_parts(value):
             if len(part) >= 2 and part.isalpha()}
 
 
-def ingest(db, side, rows, rules):
+def ingest(db, side, rows, rules, *, on_progress=None):
     id_path = rules.right_id if side else rules.left_id
     paths = [field.right if side else field.left for field in rules.fields]
-    for line, row in enumerate(rows, 1):
-        context = f"{'Правый' if side else 'Левый'} источник, запись {line}"
+    label = "right" if side else "left"
+    records = 0
+    _progress(on_progress, f"reading_{label}", **{label + "_records": 0})
+    for row in rows:
+        records += 1
+        context = f"{'Правый' if side else 'Левый'} источник, запись {records}"
         if not isinstance(row, dict):
             raise ValueError(f"{context}: ожидался объект")
         key = row.get(id_path)
@@ -80,9 +92,12 @@ def ingest(db, side, rows, rules):
                 if norm:
                     db.execute("INSERT OR IGNORE INTO observation VALUES (?, ?, ?, ?, ?)",
                                (side, entity_id, index, norm, raw))
-                if field.mode in ("name_typo", "name_one_letter"):
-                    db.executemany("INSERT OR IGNORE INTO name_token VALUES (?, ?, ?, ?)",
-                                   ((side, entity_id, index, part) for part in _name_parts(norm)))
+                    if field.mode in ("name_typo", "name_one_letter"):
+                        db.executemany("INSERT OR IGNORE INTO name_token VALUES (?, ?, ?, ?)",
+                                       ((side, entity_id, index, part) for part in _name_parts(norm)))
+        if records % PROGRESS_BATCH == 0:
+            _progress(on_progress, f"reading_{label}", **{label + "_records": records})
+    _progress(on_progress, f"reading_{label}", **{label + "_records": records})
 
 
 def _field_values(observations):
@@ -158,7 +173,9 @@ def _exact_basis(left, right, rules):
     return basis
 
 
-def results(db, rules, record_misses=False):
+def results(db, rules, record_misses=False, *, on_progress=None):
+    evaluated = 0
+    _progress(on_progress, "scoring", pairs_evaluated=0)
     for left_id, left in _left_records(db):
         found = False
         best = None
@@ -166,6 +183,9 @@ def results(db, rules, record_misses=False):
             right = values(db, 1, right_id)
             result = compare(rules, left, right)
             candidate_basis = _exact_basis(left, right, rules) + candidate_basis
+            evaluated += 1
+            if evaluated % PROGRESS_BATCH == 0:
+                _progress(on_progress, "scoring", pairs_evaluated=evaluated)
             result.update(left_id=json.loads(left_id), right_id=json.loads(right_id),
                           candidate_basis=candidate_basis)
             if result["status"] == "below_threshold":
@@ -187,19 +207,22 @@ def results(db, rules, record_misses=False):
     """):
         yield dict(left_id=None, right_id=json.loads(key), status="unmatched",
                    reason="no_retained_pair")
+    _progress(on_progress, "scoring", pairs_evaluated=evaluated)
 
 
-def match_in_database(db, left_rows, right_rows, rules, *, record_misses=False):
+def match_in_database(db, left_rows, right_rows, rules, *, record_misses=False,
+                      on_progress=None, local_files=()):
     db.executescript(SCHEMA)
-    ingest(db, 0, left_rows, rules)
-    ingest(db, 1, right_rows, rules)
+    ingest(db, 0, left_rows, rules, on_progress=on_progress)
+    ingest(db, 1, right_rows, rules, on_progress=on_progress)
+    _progress(on_progress, "indexing", local_files=local_files)
     db.executescript(INDEX)
     if record_misses:
         db.execute("""CREATE TABLE missed (
             left_id TEXT, right_id TEXT, score REAL NOT NULL,
             PRIMARY KEY(left_id, right_id)
         ) WITHOUT ROWID""")
-    yield from results(db, rules, record_misses)
+    yield from results(db, rules, record_misses, on_progress=on_progress)
 
 
 def match(left_rows, right_rows, rules):

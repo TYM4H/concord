@@ -105,7 +105,7 @@ def write_record(stream, data, checksum):
 
 
 def export_run(destination, left, right, rules, sources, *, estimated_rows=None, source_bytes=None,
-               on_preflight=None):
+               on_preflight=None, on_progress=None):
     """Сохранить результат нового запуска и вернуть счётчики по статусам."""
     destination = Path(destination)
     if destination.exists():
@@ -128,18 +128,27 @@ def export_run(destination, left, right, rules, sources, *, estimated_rows=None,
                   space_estimate=estimate)
     checksum = sha256()
     counts = Counter()
+    if on_progress is not None:
+        on_progress(dict(stage="starting"))
     try:
         with TemporaryDirectory(prefix=".concord-run-", dir=destination.parent) as tmp:
             index = Path(tmp) / snapshot_name(snapshot_id)
             report = Path(tmp) / "result.jsonl"
             index.touch(mode=0o600)
             report.touch(mode=0o600)
+            local_files = (index, report, Path(str(index) + "-journal"),
+                           Path(str(index) + "-wal"), Path(str(index) + "-shm"))
+            if on_progress is not None:
+                on_progress(dict(stage="reading_left", local_files=local_files))
             with closing(sqlite3.connect(index)) as db, report.open("wb") as output:
                 write_record(output, header, checksum)
-                for row in match_in_database(db, left, right, rules, record_misses=True):
+                for row in match_in_database(db, left, right, rules, record_misses=True,
+                                             on_progress=on_progress, local_files=local_files):
                     counts[row["status"]] += 1
                     write_record(output, {"type": "result", **row}, checksum)
                 seal_snapshot(db, header, checksum.hexdigest())
+            if on_progress is not None:
+                on_progress(dict(stage="publishing", local_files=local_files))
             # Публикация JSONL последней гарантирует, что его снимок уже на месте.
             snapshot = destination.parent / index.name
             os.link(index, snapshot)
@@ -167,4 +176,6 @@ def export_run(destination, left, right, rules, sources, *, estimated_rows=None,
             raise OSError(f"Не удалось завершить запуск в каталоге {destination.parent}: {exc}. "
                            "Незавершённый результат не опубликован.") from exc
         raise
+    if on_progress is not None:
+        on_progress(dict(stage="completed", local_files=(destination, snapshot)))
     return counts

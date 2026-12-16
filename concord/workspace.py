@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import sqlite3
 
-from .review_store import STATUSES, indexed_counts, load_run, result_signature, review_path
+from .review_store import STATUSES, _path_signature, indexed_counts, load_run, review_path
 from .rules import Rules
 from .run_snapshot import SnapshotUnavailable, open_snapshot
 from .run_comparison import RunComparison, truth_signature
@@ -20,7 +20,7 @@ def run_key(path):
 class OpenRun:
     def __init__(self, path, verified=None):
         self.path = path
-        self.signature = result_signature(path.stat())
+        self.signature = _path_signature(path)
         storage = review_path(path)
         os.close(os.open(storage, os.O_CREAT | os.O_RDWR, 0o600))
         with ExitStack() as stack:
@@ -52,6 +52,7 @@ class Workspace:
         if not self.folder.is_dir():
             raise ValueError("Выберите каталог рабочего пространства")
         self.opened = {}
+        self.pinned = {}
         self.files = {}
         self.entries = {}
         self.verified = {}
@@ -91,10 +92,30 @@ class Workspace:
         if path not in self.opened:
             new = OpenRun(path, self.verified.pop(path, None))
             if len(self.opened) >= 3:
-                old = next(p for p in self.opened if p != self.initial)
-                self.opened.pop(old).resources.close()
+                old = next((p for p in self.opened
+                            if p != self.initial and not self.pinned.get(p)), None)
+                if old is not None:
+                    self.opened.pop(old).resources.close()
             self.opened[path] = new
         return self.opened[path]
+
+    def pin(self, run):
+        """Keep a run's open databases alive while a background task reads them."""
+        if run.path is None:
+            return None
+        path = Path(run.path).resolve()
+        self.pinned[path] = self.pinned.get(path, 0) + 1
+        return path
+
+    def unpin(self, path):
+        if path is None:
+            return
+        path = Path(path).resolve()
+        count = self.pinned.get(path, 0)
+        if count <= 1:
+            self.pinned.pop(path, None)
+        else:
+            self.pinned[path] = count - 1
 
     def listing(self):
         paths = {self.initial} if self.initial else set()
@@ -109,7 +130,7 @@ class Workspace:
         for path in paths:
             try:
                 stat = path.stat()
-                stamp = result_signature(stat)
+                stamp = _path_signature(path)
                 if self.entries.get(path, (None,))[0] != stamp:
                     with path.open("rb") as stream:
                         header = json.loads(stream.readline(4 * 1024 * 1024))
@@ -162,7 +183,7 @@ class Workspace:
         if before_key == after_key:
             raise ValueError("Выберите два разных запуска")
         key = (before_key, after_key, truth_signature(truth_path),
-               result_signature(before_path.stat()), result_signature(after_path.stat()))
+               _path_signature(before_path), _path_signature(after_path))
         if self.comparison is not None and self.comparison_key == key:
             return self.comparison
         with ExitStack() as stack:
@@ -187,8 +208,8 @@ class Workspace:
 
     def remember_comparison(self, token, before_key, after_key, truth_path=None):
         comparison = self.compare_runs(before_key, after_key, truth_path)
-        label_stat = Path(comparison.truth_signature[0]).stat() if comparison.truth_signature else None
-        self.comparison_tokens[token] = before_key, after_key, truth_path, comparison.truth_signature, result_signature(label_stat) if label_stat else None
+        label_signature = _path_signature(comparison.truth_signature[0]) if comparison.truth_signature else None
+        self.comparison_tokens[token] = before_key, after_key, truth_path, comparison.truth_signature, label_signature
         while len(self.comparison_tokens) > 8:
             self.comparison_tokens.pop(next(iter(self.comparison_tokens)))
 
@@ -199,7 +220,7 @@ class Workspace:
         before, after, truth_path, truth_config, label_signature = saved
         if self.comparison is not None and self.comparison_key[:2] == (before, after):
             before_path, after_path = self.files.get(before), self.files.get(after)
-            label_stat = result_signature(Path(truth_path).stat()) if truth_path else None
-            if before_path and after_path and truth_config == self.comparison_key[2] and label_signature == label_stat and self.comparison_key[3:] == (result_signature(before_path.stat()), result_signature(after_path.stat())):
+            current_label_signature = _path_signature(truth_path) if truth_path else None
+            if before_path and after_path and truth_config == self.comparison_key[2] and label_signature == current_label_signature and self.comparison_key[3:] == (_path_signature(before_path), _path_signature(after_path)):
                 return self.comparison, before, after
         return self.compare_runs(before, after, truth_path), before, after
